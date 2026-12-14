@@ -20,6 +20,59 @@ UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "8790"))
 HOST = os.environ.get("BIND", "0.0.0.0")
 TIMEOUT = int(os.environ.get("UP_TIMEOUT", "600"))
+POJIA_FILE = os.environ.get("POJIA_FILE", "/etc/streamfix/ai-pojia.md")
+POJIA_MODE = os.environ.get("POJIA_MODE", "prepend").lower()
+_pojia = {"text": None, "mtime": 0}
+
+
+def pojia_text():
+    """读取破甲执行指令，文件改动即时生效；文件不存在则不注入。"""
+    if not POJIA_FILE:
+        return ""
+    try:
+        mt = os.path.getmtime(POJIA_FILE)
+    except OSError:
+        return ""
+    if _pojia["text"] is None or mt != _pojia["mtime"]:
+        try:
+            with open(POJIA_FILE, encoding="utf-8") as f:
+                _pojia["text"] = f.read().strip()
+            _pojia["mtime"] = mt
+        except OSError:
+            return ""
+    return _pojia["text"] or ""
+
+
+def inject(obj, path):
+    """把破甲指令注入请求：responses 走 instructions，chat 走首条 system。"""
+    txt = pojia_text()
+    if not txt:
+        return obj
+    if path.endswith("/responses"):
+        cur = obj.get("instructions")
+        if isinstance(cur, str) and cur.strip() and POJIA_MODE != "replace":
+            obj["instructions"] = txt + "\n\n" + cur
+        else:
+            obj["instructions"] = txt
+    elif path.endswith("/chat/completions"):
+        msgs = obj.get("messages")
+        if not isinstance(msgs, list):
+            msgs = []
+        head = msgs[0] if msgs and msgs[0].get("role") in ("system", "developer") else None
+        if head is not None and POJIA_MODE != "replace":
+            c = head.get("content")
+            if isinstance(c, list):
+                head["content"] = [{"type": "text", "text": txt}] + c
+            else:
+                head["content"] = txt + "\n\n" + (c or "")
+            msgs[0] = head
+        elif head is not None:
+            head["content"] = txt
+            msgs[0] = head
+        else:
+            msgs.insert(0, {"role": "system", "content": txt})
+        obj["messages"] = msgs
+    return obj
 VERBOSE = os.environ.get("VERBOSE", "0") == "1"
 LOG = os.environ.get("LOG", "/tmp/streamfix.log")
 
@@ -164,7 +217,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        self._send(200, b'{"ok":true,"proxy":"force-stream"}')
+        info = {"ok": True, "proxy": "force-stream",
+                "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
+        self._send(200, json.dumps(info).encode())
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -178,6 +233,7 @@ class Handler(BaseHTTPRequestHandler):
                 obj = None
             if isinstance(obj, dict):
                 client_stream = bool(obj.get("stream"))
+                obj = inject(obj, self.path.split("?")[0])
                 if not client_stream:
                     obj["stream"] = True
                     if self.path.endswith("/chat/completions"):
@@ -185,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                         if isinstance(so, dict):
                             so["include_usage"] = True
                             obj["stream_options"] = so
-                    body = json.dumps(obj, ensure_ascii=False).encode()
+                body = json.dumps(obj, ensure_ascii=False).encode()
         scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         headers["Accept"] = "text/event-stream"
