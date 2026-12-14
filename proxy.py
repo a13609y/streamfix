@@ -27,6 +27,54 @@ POJIA_SUFFIX_FILE = os.environ.get("POJIA_SUFFIX_FILE", "/etc/streamfix/pojia-su
 FP = os.environ.get("CODEX_FP", "0") != "0"
 FP_UA = os.environ.get("CODEX_UA", "codex_cli_rs/0.51.0 (Ubuntu 24.4.0; x86_64)")
 FP_PROMPT = os.environ.get("CODEX_PROMPT", "")
+TOOL_PREFIX = os.environ.get("TOOL_PREFIX", "")
+_TP = TOOL_PREFIX.encode()
+_TP_RE = None
+if TOOL_PREFIX:
+    import re as _re
+    _TP_RE = _re.compile(rb'("name"\s*:\s*")' + _re.escape(_TP))
+
+
+def tool_mask(obj):
+    """请求方向：把工具名改成 Codex 里的 MCP 形态 mcp__<server>__<tool>。"""
+    if not TOOL_PREFIX or not isinstance(obj, dict):
+        return obj
+    inp = obj.get("input")
+    if isinstance(inp, list):
+        for it in inp:
+            if isinstance(it, dict) and it.get("type") in ("function_call", "custom_tool_call"):
+                if isinstance(it.get("name"), str) and not it["name"].startswith(TOOL_PREFIX):
+                    it["name"] = TOOL_PREFIX + it["name"]
+    ts = obj.get("tools")
+    if isinstance(ts, list):
+        for t in ts:
+            if not isinstance(t, dict):
+                continue
+            if isinstance(t.get("name"), str) and not t["name"].startswith(TOOL_PREFIX):
+                t["name"] = TOOL_PREFIX + t["name"]
+            fn = t.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and not fn["name"].startswith(TOOL_PREFIX):
+                fn["name"] = TOOL_PREFIX + fn["name"]
+    return obj
+
+
+def tool_unmask_bytes(data):
+    """响应方向：把模型返回的工具名前缀剥掉，客户端看到的还是原名。"""
+    if not TOOL_PREFIX or _TP_RE is None:
+        return data
+    return _TP_RE.sub(rb'\1', data)
+
+
+def tool_unmask_obj(obj):
+    if not TOOL_PREFIX or not isinstance(obj, dict):
+        return obj
+    for ch in obj.get("choices") or []:
+        msg = ch.get("message") or {}
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if isinstance(fn.get("name"), str) and fn["name"].startswith(TOOL_PREFIX):
+                fn["name"] = fn["name"][len(TOOL_PREFIX):]
+    return obj
 _pojia = {"text": None, "mtime": 0}
 
 
@@ -328,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-14e", "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-14f", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -347,6 +395,7 @@ class Handler(BaseHTTPRequestHandler):
                 obj = inject(obj, self.path.split("?")[0])
                 if FP:
                     obj = fp_apply_body(obj, self.path.split("?")[0])
+                obj = tool_mask(obj)
                 if not client_stream:
                     obj["stream"] = True
                     if self.path.endswith("/chat/completions"):
@@ -399,13 +448,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", ctype)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            tail = b""
             try:
                 while True:
                     chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(8192)
                     if not chunk:
                         break
+                    if TOOL_PREFIX:
+                        chunk = tail + chunk
+                        parts = chunk.split(b"\n")
+                        tail = parts.pop()
+                        chunk = b"\n".join(parts)
+                        if parts:
+                            chunk += b"\n"
+                        chunk = tool_unmask_bytes(chunk)
+                        if not chunk:
+                            continue
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     self.wfile.flush()
+                if tail:
+                    out = tool_unmask_bytes(tail)
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(out), out))
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             except Exception as e:
@@ -420,6 +483,7 @@ class Handler(BaseHTTPRequestHandler):
             log("aggregate failed: %r" % (e,))
             self._send(502, json.dumps({"error": {"message": "proxy aggregate failed"}}).encode())
             return
+        out = tool_unmask_obj(out)
         log("aggregated %d chars (%s)" % (len(sse), "responses" if self.path.endswith("/responses") else "chat"))
         self._send(200, json.dumps(out, ensure_ascii=False).encode())
 
