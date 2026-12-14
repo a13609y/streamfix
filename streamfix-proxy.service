@@ -1,0 +1,16 @@
+[Unit]
+Description=force-stream proxy (upstream openminds.one)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/streamfix.env
+ExecStart=/usr/bin/python3 -u /opt/streamfix/proxy.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
