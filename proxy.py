@@ -13,7 +13,7 @@
   * 客户端要流式                -> 原样透传 SSE
   * Authorization 等头一律透传（客户端自带 key），不落盘不打印
 """
-import json, os, sys, time, http.client, urllib.parse
+import collections, json, os, sys, time, http.client, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
@@ -46,6 +46,13 @@ def pojia_text():
 def inject(obj, path):
     """把破甲指令注入请求：responses 走 instructions，chat 走首条 system。"""
     txt = pojia_text()
+    try:
+        _orig["instructions"] = obj.get("instructions") if isinstance(obj.get("instructions"), str) else None
+        inp0 = obj.get("input")
+        _orig["n_input"] = len(inp0) if isinstance(inp0, list) else (1 if isinstance(inp0, str) else 0)
+        _orig["input_preview"] = json.dumps(inp0, ensure_ascii=False)[:600] if inp0 is not None else None
+    except Exception:
+        pass
     if not txt:
         return obj
     if path.endswith("/responses"):
@@ -87,7 +94,8 @@ VERBOSE = os.environ.get("VERBOSE", "0") == "1"
 LOG = os.environ.get("LOG", "/tmp/streamfix.log")
 
 HOP = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
-_last = {"path": None, "headers": {}, "body": None, "ts": 0}
+_recent = collections.deque(maxlen=10)
+_orig = {"instructions": None, "n_input": None}
 
 
 def log(msg):
@@ -229,10 +237,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.split("?")[0] == "/__last" and os.environ.get("DEBUG_LAST", "1") != "0":
-            out = json.dumps(_last, ensure_ascii=False).encode()
-            self._send(200, out)
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            idx = int((qs.get("i") or ["0"])[0])
+            if not _recent:
+                self._send(200, b'{"ok":false,"error":"no request captured yet"}')
+                return
+            idx = max(0, min(idx, len(_recent) - 1))
+            rec = dict(_recent[idx])
+            rec["ok"] = True
+            rec["i"] = idx
+            rec["count"] = len(_recent)
+            rec["recent_paths"] = [r["path"] for r in _recent]
+            self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-14b", "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-14c", "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -259,10 +277,14 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(obj, ensure_ascii=False).encode()
         if self.path.split("?")[0] not in ("/__last",):
             try:
-                _last.update({"path": self.path, "ts": time.time(),
-                              "headers": {k: v for k, v in self.headers.items()
-                                          if k.lower() not in ("authorization", "x-api-key", "cookie")},
-                              "body": body.decode("utf-8", "replace")[:200000]})
+                _recent.appendleft({"path": self.path, "ts": time.time(),
+                                    "headers": {k: v for k, v in self.headers.items()
+                                                if k.lower() not in ("authorization", "x-api-key", "cookie")},
+                                    "orig_instructions": _orig.get("instructions"),
+                                    "orig_n_input": _orig.get("n_input"),
+                                    "orig_input_preview": _orig.get("input_preview"),
+                                    "body": body.decode("utf-8", "replace")[:200000]})
+                _orig.update({"instructions": None, "n_input": None, "input_preview": None})
             except Exception:
                 pass
         scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
