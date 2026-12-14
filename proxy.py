@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""force-stream proxy: 让只接受 stream=true 的中转站前置一层。
+
+用法:
+  UPSTREAM=https://pipixia1.online PORT=8790 python3 proxy.py
+
+客户端把 baseURL 指向 http://<本机IP>:8790  （v1 后缀由 UPSTREAM 里的 /v1 决定，
+若 UPSTREAM 不带路径，则原样拼接客户端路径）。
+
+行为:
+  * 请求体里 stream 缺失或 false  -> 上游强制 stream=true
+  * 客户端本来要非流式          -> 聚合 SSE 还原成普通 JSON 返回
+  * 客户端要流式                -> 原样透传 SSE
+  * Authorization 等头一律透传（客户端自带 key），不落盘不打印
+"""
+import json, os, sys, time, http.client, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
+PORT = int(os.environ.get("PORT", "8790"))
+HOST = os.environ.get("BIND", "0.0.0.0")
+TIMEOUT = int(os.environ.get("UP_TIMEOUT", "600"))
+VERBOSE = os.environ.get("VERBOSE", "0") == "1"
+LOG = os.environ.get("LOG", "/tmp/streamfix.log")
+
+HOP = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
+
+
+def log(msg):
+    line = "%s %s\n" % (time.strftime("%H:%M:%S"), msg)
+    try:
+        with open(LOG, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+    if VERBOSE:
+        sys.stderr.write(line)
+
+
+def upstream_parts(path):
+    u = urllib.parse.urlsplit(UPSTREAM)
+    base = u.path.rstrip("/")
+    return (u.scheme or "https", u.netloc,
+            (u.query and "?" + u.query or ""), base + path)
+
+
+def aggregate(sse_body):
+    """把 chat.completions 的 SSE 还原成非流式 JSON。"""
+    content, reasoning = {}, {}
+    tools, order = {}, []
+    role, finish, usage, model, cid, created = "assistant", None, None, None, None, None
+    for raw in sse_body.splitlines():
+        if not raw.startswith("data:"):
+            continue
+        data = raw[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        model = obj.get("model", model)
+        cid = obj.get("id", cid)
+        created = obj.get("created", created)
+        if obj.get("usage"):
+            usage = obj["usage"]
+        for ch in obj.get("choices") or []:
+            idx = ch.get("index", 0)
+            d = ch.get("delta") or {}
+            if d.get("role"):
+                role = d["role"]
+            if d.get("content"):
+                content[idx] = content.get(idx, "") + d["content"]
+            if d.get("reasoning_content"):
+                reasoning[idx] = reasoning.get(idx, "") + d["reasoning_content"]
+            for tc in d.get("tool_calls") or []:
+                ti = tc.get("index", 0)
+                if ti not in tools:
+                    tools[ti] = {"id": "", "type": "function",
+                                 "function": {"name": "", "arguments": ""}}
+                    order.append(ti)
+                if tc.get("id"):
+                    tools[ti]["id"] = tc["id"]
+                if tc.get("type"):
+                    tools[ti]["type"] = tc["type"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    tools[ti]["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    tools[ti]["function"]["arguments"] += fn["arguments"]
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+    choices = []
+    for idx in sorted(set(list(content) + list(reasoning) + [0])):
+        msg = {"role": role, "content": content.get(idx) or ""}
+        if reasoning.get(idx):
+            msg["reasoning_content"] = reasoning[idx]
+        if order:
+            msg["tool_calls"] = [tools[i] for i in order]
+        choices.append({"index": idx, "message": msg,
+                        "finish_reason": finish or "stop"})
+    out = {"id": cid or "chatcmpl-proxy", "object": "chat.completion",
+           "created": created or int(time.time()),
+           "model": model or "unknown", "choices": choices}
+    if usage:
+        out["usage"] = usage
+    return out
+
+
+def aggregate_responses(sse_body):
+    """把 Responses API 的 SSE 还原成非流式 response 对象。"""
+    final = None
+    items, text, args = [], {}, {}
+    for raw in sse_body.splitlines():
+        if not raw.startswith("data:"):
+            continue
+        data = raw[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        t = obj.get("type") or ""
+        if t == "response.completed" and isinstance(obj.get("response"), dict):
+            final = obj["response"]
+        elif t == "response.output_item.done" and obj.get("item"):
+            items.append(obj["item"])
+        elif t == "response.output_item.added" and obj.get("item"):
+            it = obj["item"]
+            if it.get("type") == "function_call" and it.get("id"):
+                args[it.get("id")] = it.get("arguments") or ""
+        elif t == "response.output_text.delta":
+            text[obj.get("item_id") or ""] = text.get(obj.get("item_id") or "", "") + (obj.get("delta") or "")
+        elif t == "response.function_call_arguments.delta":
+            args[obj.get("item_id") or ""] = args.get(obj.get("item_id") or "", "") + (obj.get("delta") or "")
+        elif t.endswith(".failed") or t == "error":
+            return {"error": obj.get("error") or obj}
+    if final:
+        return final
+    out = []
+    for it in items:
+        if it.get("type") == "function_call":
+            it["arguments"] = args.get(it.get("id"), it.get("arguments") or "")
+        elif it.get("type") == "message":
+            for c in it.get("content") or []:
+                if c.get("type") == "output_text" and not c.get("text"):
+                    c["text"] = text.get(it.get("id"), "")
+        out.append(it)
+    return {"object": "response", "status": "completed", "output": out}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._send(200, b'{"ok":true,"proxy":"force-stream"}')
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        client_stream = False
+        body = raw
+        if raw and b"json" in (self.headers.get("Content-Type") or "").encode():
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict):
+                client_stream = bool(obj.get("stream"))
+                if not client_stream:
+                    obj["stream"] = True
+                    if self.path.endswith("/chat/completions"):
+                        so = obj.get("stream_options") or {}
+                        if isinstance(so, dict):
+                            so["include_usage"] = True
+                            obj["stream_options"] = so
+                    body = json.dumps(obj, ensure_ascii=False).encode()
+        scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        headers["Accept"] = "text/event-stream"
+        headers["Content-Length"] = str(len(body))
+        log("POST %s -> %s%s stream_client=%s" % (self.path, netloc, path, client_stream))
+        conn = http.client.HTTPSConnection(netloc, timeout=TIMEOUT) if scheme == "https" \
+            else http.client.HTTPConnection(netloc, timeout=TIMEOUT)
+        try:
+            conn.request("POST", path + qs, body=body, headers=headers)
+            resp = conn.getresponse()
+        except Exception as e:
+            log("upstream error: %r" % (e,))
+            self._send(502, json.dumps({"error": {"message": "proxy upstream error: %s" % e}}).encode())
+            return
+        ctype = resp.getheader("Content-Type") or "application/json"
+        if resp.status >= 400:
+            data = resp.read()
+            log("upstream %s: %s" % (resp.status, data[:300]))
+            self._send(resp.status, data, ctype)
+            conn.close()
+            return
+        if client_stream or "event-stream" not in ctype:
+            self.send_response(resp.status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(8192)
+                    if not chunk:
+                        break
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception as e:
+                log("stream write failed: %r" % (e,))
+            conn.close()
+            return
+        sse = resp.read().decode("utf-8", "replace")
+        conn.close()
+        try:
+            out = aggregate_responses(sse) if self.path.endswith("/responses") else aggregate(sse)
+        except Exception as e:
+            log("aggregate failed: %r" % (e,))
+            self._send(502, json.dumps({"error": {"message": "proxy aggregate failed"}}).encode())
+            return
+        log("aggregated %d chars (%s)" % (len(sse), "responses" if self.path.endswith("/responses") else "chat"))
+        self._send(200, json.dumps(out, ensure_ascii=False).encode())
+
+
+if __name__ == "__main__":
+    if not UPSTREAM:
+        sys.exit("UPSTREAM is required, e.g. UPSTREAM=https://pipixia1.online PORT=8790 python3 proxy.py")
+    log("listening %s:%d -> %s" % (HOST, PORT, UPSTREAM))
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
