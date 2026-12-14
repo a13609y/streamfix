@@ -22,6 +22,8 @@ HOST = os.environ.get("BIND", "0.0.0.0")
 TIMEOUT = int(os.environ.get("UP_TIMEOUT", "600"))
 POJIA_FILE = os.environ.get("POJIA_FILE", "/etc/streamfix/ai-pojia.md")
 POJIA_MODE = os.environ.get("POJIA_MODE", "prepend").lower()
+POJIA_POSITION = os.environ.get("POJIA_POSITION", "head").lower()
+POJIA_SUFFIX_FILE = os.environ.get("POJIA_SUFFIX_FILE", "/etc/streamfix/pojia-suffix.md")
 _pojia = {"text": None, "mtime": 0}
 
 
@@ -43,9 +45,22 @@ def pojia_text():
     return _pojia["text"] or ""
 
 
+def pojia_suffix():
+    try:
+        with open(POJIA_SUFFIX_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 def inject(obj, path):
     """把破甲指令注入请求：responses 走 instructions，chat 走首条 system。"""
     txt = pojia_text()
+    if not txt:
+        return obj
+    _sfx = pojia_suffix()
+    if _sfx:
+        txt = txt + "\n\n" + _sfx
     try:
         _orig["instructions"] = obj.get("instructions") if isinstance(obj.get("instructions"), str) else None
         inp0 = obj.get("input")
@@ -62,7 +77,7 @@ def inject(obj, path):
         else:
             obj["instructions"] = txt
         extra = os.environ.get("POJIA_EXTRA", "1") != "0"
-        if extra and POJIA_MODE == "replace":
+        if extra:
             inp = obj.get("input")
             item = {"type": "message", "role": "developer",
                     "content": [{"type": "input_text", "text": txt}]}
@@ -70,7 +85,18 @@ def inject(obj, path):
                 obj["input"] = [item, {"type": "message", "role": "user",
                                        "content": [{"type": "input_text", "text": inp}]}]
             elif isinstance(inp, list):
-                obj["input"] = [item] + inp
+                if POJIA_POSITION == "before-user":
+                    last_user = -1
+                    for i, it in enumerate(inp):
+                        if isinstance(it, dict) and it.get("role") == "user":
+                            last_user = i
+                    if last_user >= 0:
+                        inp = inp[:last_user] + [item] + inp[last_user:]
+                    else:
+                        inp = inp + [item]
+                    obj["input"] = inp
+                else:
+                    obj["input"] = [item] + inp
     elif path.endswith("/chat/completions"):
         msgs = obj.get("messages")
         if not isinstance(msgs, list):
