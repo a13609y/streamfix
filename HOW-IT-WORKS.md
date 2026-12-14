@@ -63,6 +63,27 @@ Accept:       text/event-stream
 字段名来自 `openai/codex`：`codex-rs/core/src/client.rs`（originator）、
 `codex-rs/core/src/responses_metadata.rs`（`SESSION_ID_KEY = "session_id"`）。
 
+### 2.1.1 UA 的版本号也会被校验
+
+有的站点只放行"最新官方交互式编程客户端"，会返回
+`403 {"error":{"code":"client_not_allowed","message":"...仅支持最新官方交互式编程客户端使用，请升级客户端至最新版本..."}}`。
+这种情况下光有 `originator` 不够，UA 的**形态和版本号**都要像：
+
+```
+codex-tui/0.177.3 (Mac OS 26.4.0; arm64) iTerm.app/3.6.7     # 交互式（TUI）
+codex_cli_rs/0.51.0 (Ubuntu 24.4.0; x86_64)                    # 非交互式，版本太旧会被拒
+```
+
+排查顺序：先看返回码。
+`401 INVALID_API_KEY` = key 问题；`403 client_not_allowed` = 客户端门禁，先查 UA 版本再查提示词。
+
+实现上把 UA 与环境变量解耦，每个站点单独配：
+
+```
+CODEX_UA=codex-tui/0.177.3 (Mac OS 26.4.0; arm64) iTerm.app/3.6.7
+CODEX_ORIGINATOR=codex_cli_rs
+```
+
 **务必用白名单而不是黑名单**过滤客户端头部。黑名单会漏，典型泄漏：
 
 - `Accept-Language: zh-CN,zh-Hans;q=0.9` —— Codex 不发，但我们之前的实现直接透传了；
