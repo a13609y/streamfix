@@ -191,7 +191,6 @@ def fp_apply_headers(headers):
     headers["originator"] = "codex_cli_rs"
     headers["OpenAI-Beta"] = "responses=experimental"
     headers["Accept"] = "text/event-stream"
-    headers["Connection"] = "keep-alive"
     return headers
 
 
@@ -376,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-14f", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-14g", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -405,8 +404,16 @@ class Handler(BaseHTTPRequestHandler):
                             obj["stream_options"] = so
                 body = json.dumps(obj, ensure_ascii=False).encode()
         scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        # 只保留 API 必需的头部：客户端语言/连接类头部一律不过去，避免暴露客户端身份
+        PASS = ("content-type", "authorization", "x-api-key", "openai-organization",
+                "openai-project", "anthropic-version", "anthropic-beta")
+        headers = {k: v for k, v in self.headers.items() if k.lower() in PASS}
         headers["Accept"] = "text/event-stream"
+        if UPSTREAM.startswith("http://127.0.0.1") or UPSTREAM.startswith("http://localhost"):
+            # 走本机 shim：reqwest 会自动解压，所以可以照 Codex 的样子要 gzip
+            headers["Accept-Encoding"] = "gzip, deflate"
+        elif not client_stream:
+            headers["Accept-Encoding"] = "identity"
         if FP:
             headers = fp_apply_headers(headers)
             headers["session_id"] = fp_session(str((json.loads(body).get("prompt_cache_key") if body and body[:1] == b"{" else "") or ""))
