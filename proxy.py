@@ -24,6 +24,9 @@ POJIA_FILE = os.environ.get("POJIA_FILE", "/etc/streamfix/ai-pojia.md")
 POJIA_MODE = os.environ.get("POJIA_MODE", "prepend").lower()
 POJIA_POSITION = os.environ.get("POJIA_POSITION", "head").lower()
 POJIA_SUFFIX_FILE = os.environ.get("POJIA_SUFFIX_FILE", "/etc/streamfix/pojia-suffix.md")
+FP = os.environ.get("CODEX_FP", "0") != "0"
+FP_UA = os.environ.get("CODEX_UA", "codex_cli_rs/0.51.0 (Ubuntu 24.4.0; x86_64)")
+FP_PROMPT = os.environ.get("CODEX_PROMPT", "")
 _pojia = {"text": None, "mtime": 0}
 
 
@@ -122,6 +125,55 @@ LOG = os.environ.get("LOG", "/tmp/streamfix.log")
 HOP = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
 _recent = collections.deque(maxlen=10)
 _orig = {"instructions": None, "n_input": None}
+
+
+def fp_session(seed):
+    """由会话键派生稳定的 uuid 形状 session_id，避免每次请求都变。"""
+    import hashlib
+    h = hashlib.sha256(("codex-fp:" + (seed or "default")).encode()).hexdigest()
+    return "%s-%s-4%s-a%s-%s" % (h[:8], h[8:12], h[13:16], h[17:20], h[20:32])
+
+
+def fp_apply_headers(headers):
+    """把请求头整理成 Codex CLI 的样子。"""
+    for k in list(headers.keys()):
+        if k.lower() in ("user-agent", "originator", "session_id", "openai-beta", "x-stainless-lang"):
+            headers.pop(k, None)
+    headers["User-Agent"] = FP_UA
+    headers["originator"] = "codex_cli_rs"
+    headers["OpenAI-Beta"] = "responses=experimental"
+    headers["Accept"] = "text/event-stream"
+    headers["Connection"] = "keep-alive"
+    return headers
+
+
+def fp_apply_body(obj, path):
+    """把请求体整理成 Codex CLI 的形状。"""
+    if not isinstance(obj, dict):
+        return obj
+    key = obj.get("prompt_cache_key")
+    obj["prompt_cache_key"] = fp_session(str(key) if key else "")
+    obj["store"] = False
+    obj["stream"] = True
+    inc = obj.get("include")
+    if not isinstance(inc, list):
+        inc = []
+    if "reasoning.encrypted_content" not in inc:
+        inc.append("reasoning.encrypted_content")
+    obj["include"] = inc
+    obj.pop("metadata", None)
+    if FP_PROMPT:
+        try:
+            with open(FP_PROMPT, encoding="utf-8") as f:
+                cp = f.read().strip()
+            cur = obj.get("instructions")
+            if isinstance(cur, str) and cur and POJIA_MODE != "replace":
+                obj["instructions"] = cp + "\n\n" + cur
+            else:
+                obj["instructions"] = cp
+        except OSError:
+            pass
+    return obj
 
 
 def log(msg):
@@ -276,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-14c", "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-14d", "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -293,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(obj, dict):
                 client_stream = bool(obj.get("stream"))
                 obj = inject(obj, self.path.split("?")[0])
+                if FP:
+                    obj = fp_apply_body(obj, self.path.split("?")[0])
                 if not client_stream:
                     obj["stream"] = True
                     if self.path.endswith("/chat/completions"):
@@ -306,6 +360,9 @@ class Handler(BaseHTTPRequestHandler):
                 _recent.appendleft({"path": self.path, "ts": time.time(),
                                     "headers": {k: v for k, v in self.headers.items()
                                                 if k.lower() not in ("authorization", "x-api-key", "cookie")},
+                                    "out_headers": {k: v for k, v in headers.items()
+                                                    if k.lower() not in ("authorization", "x-api-key", "cookie")},
+                                    "fp": FP,
                                     "orig_instructions": _orig.get("instructions"),
                                     "orig_n_input": _orig.get("n_input"),
                                     "orig_input_preview": _orig.get("input_preview"),
@@ -316,6 +373,9 @@ class Handler(BaseHTTPRequestHandler):
         scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         headers["Accept"] = "text/event-stream"
+        if FP:
+            headers = fp_apply_headers(headers)
+            headers["session_id"] = fp_session(str((json.loads(body).get("prompt_cache_key") if body and body[:1] == b"{" else "") or ""))
         headers["Content-Length"] = str(len(body))
         log("POST %s -> %s%s stream_client=%s" % (self.path, netloc, path, client_stream))
         conn = http.client.HTTPSConnection(netloc, timeout=TIMEOUT) if scheme == "https" \
