@@ -26,6 +26,7 @@ POJIA_POSITION = os.environ.get("POJIA_POSITION", "head").lower()
 POJIA_SUFFIX_FILE = os.environ.get("POJIA_SUFFIX_FILE", "/etc/streamfix/pojia-suffix.md")
 FP = os.environ.get("CODEX_FP", "0") != "0"
 FP_UA = os.environ.get("CODEX_UA", "codex_cli_rs/0.51.0 (Ubuntu 24.4.0; x86_64)")
+FP_ORIGINATOR = os.environ.get("CODEX_ORIGINATOR", "codex_cli_rs")
 FP_PROMPT = os.environ.get("CODEX_PROMPT", "")
 TOOL_PREFIX = os.environ.get("TOOL_PREFIX", "")
 _TP = TOOL_PREFIX.encode()
@@ -188,7 +189,7 @@ def fp_apply_headers(headers):
         if k.lower() in ("user-agent", "originator", "session_id", "openai-beta", "x-stainless-lang"):
             headers.pop(k, None)
     headers["User-Agent"] = FP_UA
-    headers["originator"] = "codex_cli_rs"
+    headers["originator"] = FP_ORIGINATOR
     headers["OpenAI-Beta"] = "responses=experimental"
     headers["Accept"] = "text/event-stream"
     return headers
@@ -377,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-15a", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-15b", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
