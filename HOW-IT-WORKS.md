@@ -28,7 +28,7 @@
 
 ## 1. 强流式（解决 `stream_required`）
 
-有些站（如 openminds.one 的 `/v1/responses`）只接受流式请求，非流式直接 400：
+有些站（例如只开放 Responses 接口的站点，其 `/v1/responses`）只接受流式请求，非流式直接 400：
 `this site only accepts streaming requests; please set "stream": true`。
 
 但客户端可能只支持非流式。做法是在代理里两头骗：
@@ -276,7 +276,7 @@ CODEX_PROMPT=/etc/streamfix/codex.md       # 设置后用它顶掉 instructions�
 
 ```ini
 UPSTREAM=http://127.0.0.1:8811
-BIND=100.104.248.15
+BIND=<tailnet-IP>
 PORT=8791
 LOG=/var/log/streamfix.log
 UP_TIMEOUT=600
