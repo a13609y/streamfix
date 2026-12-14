@@ -1,0 +1,17 @@
+[Unit]
+Description=codex-shim (rustls TLS fingerprint relay for Codex-shaped requests)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=BIND=127.0.0.1
+Environment=PORT=8811
+Environment=UPSTREAM=https://openminds.one
+ExecStart=/opt/codex-shim/target/release/codex-shim
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
