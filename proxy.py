@@ -195,19 +195,21 @@ def fp_apply_headers(headers):
 
 
 def fp_apply_body(obj, path):
-    """把请求体整理成 Codex CLI 的形状。"""
+    """把请求体整理成 Codex CLI 的形状（只对 Responses 接口做整体整形）。"""
     if not isinstance(obj, dict):
         return obj
-    key = obj.get("prompt_cache_key")
-    obj["prompt_cache_key"] = fp_session(str(key) if key else "")
-    obj["store"] = False
+    resp_style = path.endswith("/responses")
     obj["stream"] = True
-    inc = obj.get("include")
-    if not isinstance(inc, list):
-        inc = []
-    if "reasoning.encrypted_content" not in inc:
-        inc.append("reasoning.encrypted_content")
-    obj["include"] = inc
+    if resp_style:
+        key = obj.get("prompt_cache_key")
+        obj["prompt_cache_key"] = fp_session(str(key) if key else "")
+        obj["store"] = False
+        inc = obj.get("include")
+        if not isinstance(inc, list):
+            inc = []
+        if "reasoning.encrypted_content" not in inc:
+            inc.append("reasoning.encrypted_content")
+        obj["include"] = inc
     obj.pop("metadata", None)
     if FP_PROMPT:
         try:
@@ -375,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-14g", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-15a", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
