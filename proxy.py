@@ -54,6 +54,16 @@ def inject(obj, path):
             obj["instructions"] = txt + "\n\n" + cur
         else:
             obj["instructions"] = txt
+        extra = os.environ.get("POJIA_EXTRA", "1") != "0"
+        if extra and POJIA_MODE == "replace":
+            inp = obj.get("input")
+            item = {"type": "message", "role": "developer",
+                    "content": [{"type": "input_text", "text": txt}]}
+            if isinstance(inp, str) and inp.strip():
+                obj["input"] = [item, {"type": "message", "role": "user",
+                                       "content": [{"type": "input_text", "text": inp}]}]
+            elif isinstance(inp, list):
+                obj["input"] = [item] + inp
     elif path.endswith("/chat/completions"):
         msgs = obj.get("messages")
         if not isinstance(msgs, list):
@@ -77,6 +87,7 @@ VERBOSE = os.environ.get("VERBOSE", "0") == "1"
 LOG = os.environ.get("LOG", "/tmp/streamfix.log")
 
 HOP = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
+_last = {"path": None, "headers": {}, "body": None, "ts": 0}
 
 
 def log(msg):
@@ -217,6 +228,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/__last" and os.environ.get("DEBUG_LAST", "1") != "0":
+            out = json.dumps(_last, ensure_ascii=False).encode()
+            self._send(200, out)
+            return
         info = {"ok": True, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
@@ -242,6 +257,14 @@ class Handler(BaseHTTPRequestHandler):
                             so["include_usage"] = True
                             obj["stream_options"] = so
                 body = json.dumps(obj, ensure_ascii=False).encode()
+        if self.path.split("?")[0] not in ("/__last",):
+            try:
+                _last.update({"path": self.path, "ts": time.time(),
+                              "headers": {k: v for k, v in self.headers.items()
+                                          if k.lower() not in ("authorization", "x-api-key", "cookie")},
+                              "body": body.decode("utf-8", "replace")[:200000]})
+            except Exception:
+                pass
         scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         headers["Accept"] = "text/event-stream"
