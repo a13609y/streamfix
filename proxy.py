@@ -232,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
             out = json.dumps(_last, ensure_ascii=False).encode()
             self._send(200, out)
             return
-        info = {"ok": True, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-14b", "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
