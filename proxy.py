@@ -328,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-14d", "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-14e", "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -355,6 +355,13 @@ class Handler(BaseHTTPRequestHandler):
                             so["include_usage"] = True
                             obj["stream_options"] = so
                 body = json.dumps(obj, ensure_ascii=False).encode()
+        scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        headers["Accept"] = "text/event-stream"
+        if FP:
+            headers = fp_apply_headers(headers)
+            headers["session_id"] = fp_session(str((json.loads(body).get("prompt_cache_key") if body and body[:1] == b"{" else "") or ""))
+        headers["Content-Length"] = str(len(body))
         if self.path.split("?")[0] not in ("/__last",):
             try:
                 _recent.appendleft({"path": self.path, "ts": time.time(),
@@ -370,13 +377,6 @@ class Handler(BaseHTTPRequestHandler):
                 _orig.update({"instructions": None, "n_input": None, "input_preview": None})
             except Exception:
                 pass
-        scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
-        headers["Accept"] = "text/event-stream"
-        if FP:
-            headers = fp_apply_headers(headers)
-            headers["session_id"] = fp_session(str((json.loads(body).get("prompt_cache_key") if body and body[:1] == b"{" else "") or ""))
-        headers["Content-Length"] = str(len(body))
         log("POST %s -> %s%s stream_client=%s" % (self.path, netloc, path, client_stream))
         conn = http.client.HTTPSConnection(netloc, timeout=TIMEOUT) if scheme == "https" \
             else http.client.HTTPConnection(netloc, timeout=TIMEOUT)
