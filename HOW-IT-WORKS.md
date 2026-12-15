@@ -125,6 +125,24 @@ Codex 请求的关键字段：
 > 所以 `instructions` = 基础指令原文即可，不用另外拼环境块。
 
 
+
+### 2.5 `reasoning: max` 被拒时自动降档
+
+Codex 系站点常对最高推理档单独计价，未配置就回：
+
+```
+503 {"error":{"code":"codex_model_price_not_configured", ...}}
+400/422 明确拒绝 max 推理档
+```
+
+处理：捕获到这类拒绝后，把 `reasoning.effort`（或 Chat 的 `reasoning_effort`）从 `max` 降到 `xhigh`，
+**换一个新的 `x-client-request-id` 再重放一次**；只重试一次，不改 model，不影响其它错误。
+非 max 档的请求不会被重试（避免无意义的上游往返）。
+
+实现位置：`is_max_refusal(status, data)` 判定 + `bump_reasoning(body)` 改写 + 一次重放。
+开关 `RETRY_MAX_REASONING=0` 可关闭。
+
+
 ### 2.4 Codex 身份字段：installation-id / session / thread / window
 
 只改 UA 和 `session_id` 还不够。Codex 系的严格站点会按 **installation-id** 绑定账号：
