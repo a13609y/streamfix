@@ -31,6 +31,7 @@ FP_PROMPT = os.environ.get("CODEX_PROMPT", "")
 TOOL_PREFIX = os.environ.get("TOOL_PREFIX", "")
 FP_META = os.environ.get("CODEX_METADATA", "1") != "0"
 FP_SEED_FILE = os.environ.get("FP_SEED_FILE", "/etc/streamfix/fp-seed")
+RETRY_MAX = os.environ.get("RETRY_MAX_REASONING", "1") != "0"
 _seed_cache = {"v": None}
 
 
@@ -161,6 +162,31 @@ def pojia_suffix():
             return f.read().strip()
     except OSError:
         return ""
+
+
+def bump_reasoning(body):
+    """把 reasoning.effort / reasoning_effort 从 max 降到 xhigh。"""
+    try:
+        o = json.loads(body)
+    except Exception:
+        return body
+    if not isinstance(o, dict):
+        return body
+    r = o.get("reasoning")
+    if isinstance(r, dict) and str(r.get("effort", "")).lower() == "max":
+        r["effort"] = "xhigh"
+    if str(o.get("reasoning_effort", "")).lower() == "max":
+        o["reasoning_effort"] = "xhigh"
+    return json.dumps(o, ensure_ascii=False).encode()
+
+
+def is_max_refusal(status, data):
+    t = (data or b"")[:600].decode("utf-8", "replace")
+    if status == 503 and "codex_model_price_not_configured" in t:
+        return True
+    if status in (400, 422) and "max" in t and ("reasoning" in t or "effort" in t):
+        return True
+    return False
 
 
 def inject(obj, path):
@@ -455,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] != "/":
             self._proxy_get()
             return
-        info = {"ok": True, "ver": "2026-12-15d", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-15e", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -485,6 +511,7 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
         client_stream = False
+        retried = False
         body = raw
         if raw and b"json" in (self.headers.get("Content-Type") or "").encode():
             try:
@@ -550,9 +577,37 @@ class Handler(BaseHTTPRequestHandler):
         if resp.status >= 400:
             data = resp.read()
             log("upstream %s: %s" % (resp.status, data[:300]))
-            self._send(resp.status, data, ctype)
             conn.close()
-            return
+            if RETRY_MAX and not retried and is_max_refusal(resp.status, data):
+                nb = bump_reasoning(body)
+                if nb != body:
+                    body = nb
+                    retried = True
+                    headers["Content-Length"] = str(len(body))
+                    if "x-client-request-id" in headers:
+                        headers["x-client-request-id"] = _uuid_from(os.urandom(24))
+                    log("retry with reasoning=xhigh")
+                    conn = http.client.HTTPSConnection(netloc, timeout=TIMEOUT) if scheme == "https" \
+                        else http.client.HTTPConnection(netloc, timeout=TIMEOUT)
+                    try:
+                        conn.request("POST", path + qs, body=body, headers=headers)
+                        resp = conn.getresponse()
+                    except Exception as e:
+                        self._send(502, json.dumps({"error": {"message": "proxy upstream error: %s" % e}}).encode())
+                        return
+                    ctype = resp.getheader("Content-Type") or "application/json"
+                    if resp.status >= 400:
+                        data = resp.read()
+                        log("retry upstream %s: %s" % (resp.status, data[:300]))
+                        self._send(resp.status, data, ctype)
+                        conn.close()
+                        return
+                else:
+                    self._send(resp.status, data, ctype)
+                    return
+            else:
+                self._send(resp.status, data, ctype)
+                return
         if client_stream or "event-stream" not in ctype:
             self.send_response(resp.status)
             self.send_header("Content-Type", ctype)
