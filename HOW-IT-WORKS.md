@@ -203,6 +203,11 @@ Debian 13 自带 `rustc 1.85`，`reqwest 0.12` 的依赖链里 `idna_adapter 1.2
 
 ---
 
+
+> 提示：有些站点（one-api / new-api 系）会**关掉 `/v1/chat/completions` 只留 `/v1/responses`**。
+> 探测时先分别打这两个端点：返回 `endpoint_disabled` 就说明客户端必须走 Responses 格式，
+> 这和“客户端伪装”是两回事，换协议不是代理能替的——但代理这边两条协议都支持（`inject()` 里分了两支）。
+
 ## 4. 工具名伪装：走 MCP 而不是"改名映射"
 
 ### 4.1 为什么映射到 Codex 原生名反而更糟
@@ -350,6 +355,7 @@ DEBUG_LAST=1
 | `403 client_not_allowed`（Claude 系站点） | 站点校验系统提示里是否有特定句子 | 在 `system` / `instructions` 里放对应原文（另一套指纹） |
 | 改了 `/etc/streamfix.env` 没生效 | unit 里是内联 `Environment=` | 改成 `EnvironmentFile=/etc/streamfix.env` |
 | 客户端人格消失 | 用了 `replace` 把整个系统提示换了 | 改 `prepend`，或按本文分层 |
+| `{"error":{"code":"endpoint_disabled","message":"API 接口 /v1/chat/completions 已关闭"}}` | 站点只开放 Responses 接口（one-api 类常见） | 客户端 provider 的接口格式必须选 Responses（OpenAI Responses），不能用 Chat Completions |
 | 刷新模型列表失败：`the response is not a model list: {"ok":true,...}` | 代理把 GET 当成健康检查，没转发 `/v1/models` | 只让 `/` 与 `/__last` 本地处理，其余 GET 带 `Authorization` 转发上游 |
 | `curl raw.githubusercontent.com` 拿到旧文件 | CDN 缓存 | 加 `?x=$(date +%s)`，或改走 `api.github.com/.../contents?ref=main` + `Accept: application/vnd.github.raw` |
 | 手机终端粘 heredoc 写文件出错 | 移动端软键盘折行把 heredoc 挤掉几行 | 不用 heredoc：`printf '...\n' > file` 或从 URL 拉文件 |
