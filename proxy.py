@@ -29,6 +29,62 @@ FP_UA = os.environ.get("CODEX_UA", "codex_cli_rs/0.51.0 (Ubuntu 24.4.0; x86_64)"
 FP_ORIGINATOR = os.environ.get("CODEX_ORIGINATOR", "codex_cli_rs")
 FP_PROMPT = os.environ.get("CODEX_PROMPT", "")
 TOOL_PREFIX = os.environ.get("TOOL_PREFIX", "")
+FP_META = os.environ.get("CODEX_METADATA", "1") != "0"
+FP_SEED_FILE = os.environ.get("FP_SEED_FILE", "/etc/streamfix/fp-seed")
+_seed_cache = {"v": None}
+
+
+def fp_seed():
+    """持久种子：安装级指纹的根，首次运行生成并落盘。"""
+    if _seed_cache["v"]:
+        return _seed_cache["v"]
+    try:
+        with open(FP_SEED_FILE, "rb") as f:
+            v = f.read().strip()
+            if len(v) >= 32:
+                _seed_cache["v"] = v
+                return v
+    except OSError:
+        pass
+    v = os.urandom(32)
+    try:
+        with open(FP_SEED_FILE, "wb") as f:
+            f.write(v)
+        os.chmod(FP_SEED_FILE, 0o600)
+    except OSError:
+        pass
+    _seed_cache["v"] = v
+    return v
+
+
+def fp_scope(auth):
+    """按凭证做作用域：不同 key 得到不同身份，不保存原文。"""
+    import hashlib
+    raw = (auth or "anon").encode()
+    h = hashlib.sha256(b"ua-switcher/scope/v1\0" + raw).hexdigest()
+    return h[:24]
+
+
+def _uuid_from(data):
+    import hashlib
+    h = hashlib.sha256(data).hexdigest()
+    return "%s-%s-4%s-a%s-%s" % (h[:8], h[8:12], h[13:16], h[17:20], h[20:32])
+
+
+def fp_installation_id(scope):
+    import hmac as _hmac, hashlib
+    key = fp_seed()
+    mac = _hmac.new(key, b"ua-switcher/codex/installation/v1\0" + scope.encode(), hashlib.sha256).digest()
+    return _uuid_from(mac)
+
+
+def fp_client_metadata(session_id, scope):
+    return {
+        "x-codex-installation-id": fp_installation_id(scope),
+        "session_id": session_id,
+        "thread_id": session_id,
+        "x-codex-window-id": session_id + ":0",
+    }
 _TP = TOOL_PREFIX.encode()
 _TP_RE = None
 if TOOL_PREFIX:
@@ -77,6 +133,8 @@ def tool_unmask_obj(obj):
                 fn["name"] = fn["name"][len(TOOL_PREFIX):]
     return obj
 _pojia = {"text": None, "mtime": 0}
+_cur_auth = [None]
+_fp_ids = [None]
 
 
 def pojia_text():
@@ -194,6 +252,12 @@ def fp_apply_headers(headers):
     headers["originator"] = FP_ORIGINATOR
     headers["OpenAI-Beta"] = "responses=experimental"
     headers["Accept"] = "text/event-stream"
+    cm = _fp_ids[0]
+    if FP_META and isinstance(cm, dict):
+        headers["x-codex-installation-id"] = cm["x-codex-installation-id"]
+        headers["session_id"] = cm["session_id"]
+        headers["x-codex-window-id"] = cm["x-codex-window-id"]
+        headers["x-client-request-id"] = _uuid_from(os.urandom(24))
     return headers
 
 
@@ -203,6 +267,14 @@ def fp_apply_body(obj, path):
         return obj
     resp_style = path.endswith("/responses")
     obj["stream"] = True
+    if resp_style and FP_META:
+        scope = fp_scope(_cur_auth[0])
+        sid = fp_session(str(obj.get("prompt_cache_key") or "") + scope)
+        cm = fp_client_metadata(sid, scope)
+        cur_cm = obj.get("client_metadata")
+        if not isinstance(cur_cm, dict) or not cur_cm.get("x-codex-installation-id"):
+            obj["client_metadata"] = cm
+        _fp_ids[0] = cm
     if resp_style:
         key = obj.get("prompt_cache_key")
         obj["prompt_cache_key"] = fp_session(str(key) if key else "")
@@ -383,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] != "/":
             self._proxy_get()
             return
-        info = {"ok": True, "ver": "2026-12-15c", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
+        info = {"ok": True, "ver": "2026-12-15d", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
 
@@ -421,6 +493,8 @@ class Handler(BaseHTTPRequestHandler):
                 obj = None
             if isinstance(obj, dict):
                 client_stream = bool(obj.get("stream"))
+                _cur_auth[0] = self.headers.get("Authorization") or self.headers.get("x-api-key")
+                _fp_ids[0] = None
                 obj = inject(obj, self.path.split("?")[0])
                 if FP:
                     obj = fp_apply_body(obj, self.path.split("?")[0])
@@ -444,7 +518,8 @@ class Handler(BaseHTTPRequestHandler):
             headers["Accept-Encoding"] = "identity"
         if FP:
             headers = fp_apply_headers(headers)
-            headers["session_id"] = fp_session(str((json.loads(body).get("prompt_cache_key") if body and body[:1] == b"{" else "") or ""))
+            if not (FP_META and isinstance(_fp_ids[0], dict)):
+                headers["session_id"] = fp_session(str((json.loads(body).get("prompt_cache_key") if body and body[:1] == b"{" else "") or ""))
         headers["Content-Length"] = str(len(body))
         if self.path.split("?")[0] not in ("/__last",):
             try:
