@@ -172,6 +172,8 @@ VERBOSE = os.environ.get("VERBOSE", "0") == "1"
 LOG = os.environ.get("LOG", "/tmp/streamfix.log")
 
 HOP = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
+PASS = ("content-type", "authorization", "x-api-key", "openai-organization",
+        "openai-project", "anthropic-version", "anthropic-beta")
 _recent = collections.deque(maxlen=10)
 _orig = {"instructions": None, "n_input": None}
 
@@ -378,9 +380,34 @@ class Handler(BaseHTTPRequestHandler):
             rec["recent_paths"] = [r["path"] for r in _recent]
             self._send(200, json.dumps(rec, ensure_ascii=False).encode())
             return
-        info = {"ok": True, "ver": "2026-12-15b", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
+        if self.path.split("?")[0] != "/":
+            self._proxy_get()
+            return
+        info = {"ok": True, "ver": "2026-12-15c", "tool_prefix": TOOL_PREFIX, "codex_fp": FP, "proxy": "force-stream",
                 "pojia": len(pojia_text()), "pojia_mode": POJIA_MODE}
         self._send(200, json.dumps(info).encode())
+
+    def _proxy_get(self):
+        """把 GET（如 /v1/models）原样转发上游，只回传结果。"""
+        scheme, netloc, qs, path = upstream_parts(self.path)
+        headers = {k: v for k, v in self.headers.items() if k.lower() in PASS}
+        headers["Accept-Encoding"] = "identity"
+        if FP:
+            headers = fp_apply_headers(headers)
+        conn = http.client.HTTPSConnection(netloc, timeout=60) if scheme == "https" \
+            else http.client.HTTPConnection(netloc, timeout=60)
+        try:
+            conn.request("GET", path + qs, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            ctype = resp.getheader("Content-Type") or "application/json"
+        except Exception as e:
+            conn.close()
+            self._send(502, json.dumps({"error": {"message": "proxy upstream error: %s" % e}}).encode())
+            return
+        conn.close()
+        log("GET %s -> %s %s (%d bytes)" % (self.path, netloc, resp.status, len(data)))
+        self._send(resp.status, data, ctype)
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -408,8 +435,6 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(obj, ensure_ascii=False).encode()
         scheme, netloc, qs, path = upstream_parts(self.path.split("?")[0])
         # 只保留 API 必需的头部：客户端语言/连接类头部一律不过去，避免暴露客户端身份
-        PASS = ("content-type", "authorization", "x-api-key", "openai-organization",
-                "openai-project", "anthropic-version", "anthropic-beta")
         headers = {k: v for k, v in self.headers.items() if k.lower() in PASS}
         headers["Accept"] = "text/event-stream"
         if UPSTREAM.startswith("http://127.0.0.1") or UPSTREAM.startswith("http://localhost"):
