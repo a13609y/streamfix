@@ -335,7 +335,10 @@ DEBUG_LAST=1
    `http2.akamai_fingerprint_hash`，和已知客户端比对。
 3. **假上游回归**：本地起一个会拒绝非流式、会 gzip、会返回带前缀工具名的假服务器，
    跑三条断言：非流式也能过、gzip 被解开、工具名双向正确。
-4. **真机闭环**：发一个必须调用工具的任务（`ls`、`date`），确认答案是真实输出。
+4. **GET 通道自检**：用任意假 key 打 `GET /v1/models`。
+   如果返回的是代理自己的 `{"ok":true,...}`，说明 GET 没转发；
+   返回上游的 `401 Invalid API Key` 才是对的（说明请求真的出站了）。
+5. **真机闭环**：发一个必须调用工具的任务（`ls`、`date`），确认答案是真实输出。
 
 ---
 
@@ -347,6 +350,7 @@ DEBUG_LAST=1
 | `403 client_not_allowed`（Claude 系站点） | 站点校验系统提示里是否有特定句子 | 在 `system` / `instructions` 里放对应原文（另一套指纹） |
 | 改了 `/etc/streamfix.env` 没生效 | unit 里是内联 `Environment=` | 改成 `EnvironmentFile=/etc/streamfix.env` |
 | 客户端人格消失 | 用了 `replace` 把整个系统提示换了 | 改 `prepend`，或按本文分层 |
+| 刷新模型列表失败：`the response is not a model list: {"ok":true,...}` | 代理把 GET 当成健康检查，没转发 `/v1/models` | 只让 `/` 与 `/__last` 本地处理，其余 GET 带 `Authorization` 转发上游 |
 | `curl raw.githubusercontent.com` 拿到旧文件 | CDN 缓存 | 加 `?x=$(date +%s)`，或改走 `api.github.com/.../contents?ref=main` + `Accept: application/vnd.github.raw` |
 | 手机终端粘 heredoc 写文件出错 | 移动端软键盘折行把 heredoc 挤掉几行 | 不用 heredoc：`printf '...\n' > file` 或从 URL 拉文件 |
 | `cargo build` 报 `requires rustc 1.86` | Debian 自带 1.85 | 用 rustup 装 stable |
