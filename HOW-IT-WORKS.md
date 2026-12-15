@@ -124,6 +124,38 @@ Codex 请求的关键字段：
 > 注意：Codex 的 `<environment_context>` 是作为**用户消息片段**插入的，不在 `instructions` 里，
 > 所以 `instructions` = 基础指令原文即可，不用另外拼环境块。
 
+
+### 2.4 Codex 身份字段：installation-id / session / thread / window
+
+只改 UA 和 `session_id` 还不够。Codex 系的严格站点会按 **installation-id** 绑定账号：
+多个 key 共用一个安装指纹会触发 `403 codex_access_restricted`。完整做法（参考
+`x1051445024/magpie-ua-switcher` 的实现）：
+
+```
+header  x-codex-installation-id   = HMAC(seed, "…/installation/v1\0" + scope) → uuid 形状
+header  session_id                = 由会话键派生的稳定 uuid
+header  x-codex-window-id         = "<session_id>:0"
+header  x-client-request-id       = 每请求随机
+body    client_metadata           = { x-codex-installation-id, session_id, thread_id, x-codex-window-id }
+```
+
+要点：
+
+1. **持久种子**：`/etc/streamfix/fp-seed`（32 字节，0600，首启生成）。换机器或删掉它就等于换了一张新脸。
+2. **作用域 = 凭证哈希**：`scope = sha256("…/scope/v1\0" + Authorization)[:24]`。
+   不同 key 自然得到不同的 installation-id，实现多账号隔离；**只存哈希，不落原文、不进日志**。
+3. **稳定性**：同一 key + 同一会话 → installation-id / session_id 稳定（否则缓存和会话连续性会断），
+   只有 `x-client-request-id` 每请求新生成。
+4. **不要覆盖外来值**：如果请求里已经有别人写的 `client_metadata.x-codex-installation-id`，保留原样。
+
+实测（同一 key 两次请求 vs 不同 key）：
+
+```text
+sk-AAAA  → install 52462a8e…  sess 69c0cfef…    同一 key 再发：install/session 不变，x-client-request-id 变
+sk-BBBB  → install 65f2e52b…  sess 2280c3f8…    ← 与 A 完全不同
+```
+
+
 ### 2.3 session_id 派生
 
 ```python
